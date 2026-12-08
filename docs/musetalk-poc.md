@@ -1,6 +1,6 @@
 # PoC local de MuseTalk 1.5
 
-Última actualización: 2026-08-14
+Última actualización: 2026-12-08
 
 ## Objetivo
 
@@ -214,8 +214,8 @@ Registrar una fila por prueba:
 
 | Modo | Duración audio | Preparación avatar | Tiempo inferencia | FPS efectivos | Pico VRAM | Pico RAM | Resultado |
 |---|---:|---:|---:|---:|---:|---:|---|
-| normal | — | — | — | — | — | — | pendiente |
-| realtime | — | — | — | — | — | — | pendiente |
+| normal local | — | — | no ejecutada | — | 3.072 MiB totales | 8 GB totales | bloqueada antes de inferencia: la UNet oficial se carga en CUDA en FP32 y sus pesos calculados ocupan ~3.242 MiB |
+| ZeroGPU (imagen + audio ~4 s) | ~4,02 s | servicio remoto | completada | 25 fps / 100 frames | remoto | remoto | MP4 válido, pero salida prácticamente estática y sin lip-sync útil |
 
 Además de las métricas numéricas, evaluar:
 
@@ -258,31 +258,56 @@ AvatarController
 
 Una futura integración podría añadir un `MuseTalkAvatarRenderer` o, si la inferencia se ejecuta fuera del navegador, un adaptador cliente que hable con un servicio de avatar. `ConsultationController` y el dominio no deben importar MuseTalk.
 
-### Restricción crítica: audio reutilizable
+### Audio reutilizable: resuelto en la arquitectura actual
 
-El TTS actual usa Web Speech API (`speechSynthesis`). Esa API reproduce la voz en el dispositivo, pero nuestra implementación no obtiene de ella un WAV/PCM/stream reutilizable para alimentar MuseTalk.
+Desde la integración del TTS HTTP, la voz principal ya devuelve el audio como dato reutilizable. `HttpAudioSpeechSynthesizer` crea un `Blob` y un `Object URL` y los expone en los callbacks mediante `audio: { blob, url }`.
 
-Por tanto, un avatar dinámico basado en MuseTalk necesita que la capa de voz pueda proporcionar **el audio como dato**, no solo reproducirlo.
+`src/main.js` ya propaga esa referencia al `AvatarController`: primero en `thinking` cuando el audio está listo y después en `speaking` cuando comienza la reproducción. Por tanto, un futuro renderer de lip-sync no necesita capturar Web Speech API ni modificar el dominio para obtener el audio.
 
-La integración futura deberá utilizar uno de estos patrones:
-
-```text
-Texto → TTS que devuelve audio → AvatarEngine(MuseTalk) → vídeo + audio
-```
-
-ó
+El patrón vigente es:
 
 ```text
-Texto → servicio local/remoto de voz → stream/archivo de audio
-                                  └→ MuseTalk
+Texto → TTS HTTP → Blob/Object URL
+                   ├→ reproducción de voz
+                   └→ AvatarController(context.audio) → renderer de avatar
 ```
 
-El `AvatarController` no cambia; el futuro adaptador de voz/avatar sí deberá compartir una referencia de audio o stream durante `speaking`.
+Si el motor de lip-sync no puede ejecutarse en navegador, un adaptador de infraestructura podrá enviar ese audio a un proceso local o servicio específico y devolver vídeo/frames al renderer, manteniendo `ConsultationController` y el dominio independientes del proveedor.
 
-Esta dependencia no se resolverá dentro de la PoC #7: para la prueba se utilizará un WAV generado previamente con la voz disponible.
+## Resultado de la PoC · 2026-12-08
+
+Versión oficial revisada: `0a89dec45a0192b824e3cf4daf96c239440c5ed8`.
+
+Comprobaciones realizadas en el equipo objetivo:
+
+- CUDA funcional en WSL mediante operación tensorial real.
+- PyTorch `2.0.1+cu118`.
+- GPU: GeForce GTX 1060 con 3.072 MiB de VRAM dedicada.
+- La configuración oficial de MuseTalk 1.5 describe 849.947.844 parámetros para la UNet.
+- Eso equivale a aproximadamente 3.242 MiB solo en pesos FP32, antes de otros modelos, buffers y activaciones.
+- En el código oficial revisado, la UNet se mueve a CUDA antes de aplicar la reducción de precisión, tanto en el flujo normal como en realtime.
+
+Por ello no se fuerza una inferencia local destinada previsiblemente a OOM: el bloqueo queda identificado antes de procesar material biométrico.
+
+También se probó una vía gratuita remota con el Space `henrybit/musetalk-1-5` sobre Hugging Face ZeroGPU:
+
+- un audio largo fue rechazado por exceder el tiempo máximo de GPU solicitado;
+- con un clip de ~4 s la ejecución completó y produjo un MP4 válido de ~4,02 s, 25 fps y 100 frames;
+- con imagen estática no se obtuvo lip-sync visualmente útil;
+- la cuota diaria de ZeroGPU impide considerarlo una base estable del producto.
+
+### Dictamen
+
+**MuseTalk 1.5: no viable tal cual para el hardware local objetivo.**
+
+Este dictamen no demuestra que una variante modificada con carga optimizada, cuantización o una GPU distinta no pudiera funcionar. Esas líneas quedan fuera de esta PoC porque el objetivo era validar la versión oficial con coste recurrente 0 € en el equipo disponible.
+
+La vía ZeroGPU tampoco se adopta: sirve para experimentación puntual, pero sus límites de cuota/tiempo y el resultado visual obtenido no cumplen el objetivo de una experiencia estable.
 
 ## Estado
 
-- Preparación técnica/documental: en curso.
-- Inferencia local real: pendiente de ejecutar en el equipo objetivo.
-- Clasificación de viabilidad: pendiente de métricas reales.
+- Preparación técnica/documental: completada.
+- Versión exacta y bloqueo local: documentados.
+- Clasificación: **no viable tal cual en GTX 1060 3 GB**.
+- Encaje con el audio actual y `AvatarController`: documentado.
+- Siguiente línea recomendada: evaluar un motor de lip-sync más ligero, manteniendo coste recurrente 0 € y el contrato de avatar existente.
